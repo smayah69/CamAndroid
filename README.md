@@ -259,6 +259,7 @@ analytics or tracking.
   charge), and that you accepted the prompt on the phone. A few brands need their own USB driver.
 - **Fingerprint mismatch**: you reinstalled the app or cleared its data, which creates a new identity.
   Click *Forget* and pair again. If you did neither, treat it as a possible interception.
-- **Choppy video**: check the status bar and the Logs tab. If it says JPEG, update the phone app
-  (H.264 needs the new version on both sides). Otherwise lower the quality or resolution, use 5 GHz
-  Wi-Fi, or switch to USB.
+- **Choppy video**: update both apps, then restart the video app so it loads the new camera. Over
+  Wi-Fi, keep CamAndroid open on the phone: Android slows Wi-Fi down when the screen is off. The
+  picture gets less sharp by itself when the network is slow; 5 GHz Wi-Fi or USB keeps it sharp. If
+  the status bar says JPEG, the phone app is too old.

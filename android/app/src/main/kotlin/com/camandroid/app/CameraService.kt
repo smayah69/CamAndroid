@@ -38,7 +38,7 @@ class CameraService : LifecycleService() {
     private var source: CameraXFrameSource? = null
     private var registration: NsdManager.RegistrationListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLocks = emptyList<WifiManager.WifiLock>()
     private val handler = Handler(Looper.getMainLooper())
     private val idleStop = object : Runnable {
         override fun run() {
@@ -194,24 +194,25 @@ class CameraService : LifecycleService() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CamAndroid:stream")
                 .apply { acquire() }
         }
-        if (wifiLock == null) {
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        if (wifiLocks.isEmpty()) {
+            // Low latency only works while the app is on screen. High performance covers the rest up
+            // to Android 13; newer versions treat it as low latency, so there the app keeps the
+            // screen on instead (see MainScreen).
+            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            val modes = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) add(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) add(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
             }
-            wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-                .createWifiLock(mode, "CamAndroid:stream")
-                .apply { acquire() }
+            wifiLocks = modes.map { mode -> wifi.createWifiLock(mode, "CamAndroid:stream$mode").apply { acquire() } }
         }
     }
 
     private fun releaseLocks() {
         wakeLock?.takeIf { it.isHeld }?.release()
         wakeLock = null
-        wifiLock?.takeIf { it.isHeld }?.release()
-        wifiLock = null
+        wifiLocks.filter { it.isHeld }.forEach { it.release() }
+        wifiLocks = emptyList()
     }
 
     private fun createChannel() {

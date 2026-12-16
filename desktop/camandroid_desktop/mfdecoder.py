@@ -15,6 +15,11 @@ from .resources import find_bundled
 
 DLL = "camandroid-h264.dll"
 
+# Access unit delimiter. Phones pad some frames with filler data to keep the bitrate constant, and
+# the decoder then can't tell that the picture is complete: it holds it back until the next frame,
+# and one of the two is never shown. This marks the end of every frame.
+END_OF_FRAME = b"\x00\x00\x00\x01\x09\xf0"
+
 
 class DecoderUnavailable(Exception):
     pass
@@ -36,6 +41,8 @@ def _load():
         lib.cah_decode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         lib.cah_size.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         lib.cah_to_rgb.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        if hasattr(lib, "cah_render"):  # missing in DLLs from 0.3.55 and older
+            lib.cah_render.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 6
         lib.cah_destroy.argtypes = [ctypes.c_void_p]
         _lib = lib
     return _lib
@@ -51,6 +58,7 @@ class MFDecoder:
 
     def decode(self, data: bytes) -> bool:
         """Feeds one access unit. True when a new picture is ready."""
+        data += END_OF_FRAME
         rc = self._lib.cah_decode(self._handle, data, len(data))
         if rc < 0:
             raise ValueError(f"H.264 decode failed (HRESULT 0x{rc & 0xFFFFFFFF:08X})")
@@ -66,6 +74,16 @@ class MFDecoder:
         """The latest picture as an RGB array, scaled to width x height."""
         out = np.empty((height, width, 3), dtype=np.uint8)
         if not self._lib.cah_to_rgb(self._handle, out.ctypes.data, width, height, width * 3):
+            raise ValueError("no picture decoded yet")
+        return out
+
+    def render(self, width: int, height: int, rotation: int, mirror: bool, fill: bool) -> np.ndarray | None:
+        """The latest picture rotated, mirrored and fitted into width x height, all in one pass
+        (several times faster than doing it with numpy). None when the DLL is too old for it."""
+        if not hasattr(self._lib, "cah_render"):
+            return None
+        out = np.empty((height, width, 3), dtype=np.uint8)
+        if not self._lib.cah_render(self._handle, out.ctypes.data, width, height, width * 3, rotation, mirror, fill):
             raise ValueError("no picture decoded yet")
         return out
 

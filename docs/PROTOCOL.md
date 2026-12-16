@@ -87,9 +87,11 @@ Before it sends `auth`, the client checks that the presented fingerprint matches
 
 ```
 C → S  {"op":"start","width":1280,"height":720,"fps":60,"quality":80,"camera":"back","torch":false,
-        "codecs":["h264","jpeg"]}
-S → C  {"op":"started",…,"codec":"h264"}   then type-2 frames
+        "codecs":["h264","jpeg"],"acks":true}
+S → C  {"op":"started",…,"codec":"h264","acks":true}   then type-2 frames
 C → S  {"op":"update", any subset of the start fields}   → {"op":"updated",…}
+C → S  {"op":"ack","ts":<timestamp_us>}                  (no reply; this frame and all before it arrived)
+C → S  {"op":"keyframe"}                                 (no reply; the decoder needs a key frame)
 C → S  {"op":"stop"}                                     → {"op":"stopped"}
 C → S  {"op":"ping"}                                     → {"op":"pong"}
 ```
@@ -99,9 +101,19 @@ sends none (older desktop apps). `quality` (30-100) is the JPEG quality, or sets
 (about 6 Mbit/s for 720p60 at 80). The camera runs at a fixed frame rate (for example [60, 60]) when
 it supports one, so it does not slow down in dim light.
 
-A congested link drops frames instead of adding latency: a key frame replaces every frame still
-queued, and when about a quarter of a second of H.264 frames is waiting, the phone drops them and
-asks its encoder for a new key frame.
+`ack` and `keyframe` may only be sent when `started` contains `"acks":true` (older phone apps answer
+them with an error). `acks` in `start` promises to acknowledge every frame, or the last of several
+that arrived together.
+
+A congested link lowers the quality first and drops frames instead of adding latency. From the
+acknowledgements the phone sees how long frames take; when that grows it lowers the H.264 bitrate,
+and raises it again when the network recovers (`FlowControl.kt`). It sends nothing new while frames
+older than about 0.2 s are still on their way. When about a quarter of a second of H.264 frames is
+waiting behind those, it drops them and asks its encoder for a new key frame. A computer that
+acknowledges nothing for 10 s is disconnected.
+
+The client shows frames by their timestamps, not on arrival: it waits as long as frames are usually
+late (at most 0.12 s), which evens out Wi-Fi that delivers them in clumps (`playout.py`).
 
 ## Security notes
 

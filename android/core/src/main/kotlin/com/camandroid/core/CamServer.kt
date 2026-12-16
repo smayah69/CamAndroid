@@ -89,7 +89,8 @@ class CamServer(
     }
 
     private inner class Session(private val socket: SSLSocket) : Closeable {
-        private val queue = FrameQueue { source.requestKeyFrame() }
+        private val flow = FlowControl { source.setBitrate(it) }
+        private val queue = FrameQueue(onOverflow = { flow.onDropped() }, requestKeyFrame = { source.requestKeyFrame() })
         private var clientName = "unknown"
         private var streaming = false
         private var config = StreamConfig()
@@ -208,17 +209,22 @@ class CamServer(
                         queue.maxBacklog = backlogFor(config.fps)
                         val jpeg = config.codec == StreamConfig.CODEC_JPEG
                         if (streaming) source.stop()
+                        val acks = msg.body.bool("acks") == true
+                        flow.start(config.bitrate, acks)
                         source.start(config) { data, rotation, flags, ts ->
                             val f = if (jpeg) flags or Protocol.FLAG_KEY_FRAME else flags
                             queue.offer(PendingFrame(data, rotation, f, ts))
                         }
                         streaming = true
-                        writer.writeControl(configMessage("started"))
+                        writer.writeControl(configMessage("started", acks))
                         listener.onStreaming(clientName, config)
                     }
                     "update" -> {
                         config = parseConfig(msg.body, config)
-                        if (streaming) source.update(config)
+                        if (streaming) {
+                            source.update(config)
+                            flow.setMaxBitrate(config.bitrate)
+                        }
                         writer.writeControl(configMessage("updated"))
                         if (streaming) listener.onStreaming(clientName, config)
                     }
@@ -228,6 +234,8 @@ class CamServer(
                         writer.writeControl(buildJsonObject { put("op", "stopped") })
                         listener.onStreamStopped(clientName)
                     }
+                    "ack" -> msg.body.long("ts")?.let(flow::onAck)
+                    "keyframe" -> if (streaming) source.requestKeyFrame()
                     "ping" -> writer.writeControl(buildJsonObject { put("op", "pong") })
                     else -> writer.writeControl(error("protocol", "unknown op"))
                 }
@@ -237,8 +245,12 @@ class CamServer(
         private fun sendLoop(writer: MessageWriter) {
             try {
                 while (true) {
+                    flow.awaitRoom() // first, so that frames that must wait can still be dropped
                     val f = queue.take() ?: return
+                    flow.onSending(f.timestampUs, f.data.size)
+                    val start = System.nanoTime()
                     writer.writeFrame(f.timestampUs, f.rotation, f.flags, f.data)
+                    flow.onWritten((System.nanoTime() - start) / 1_000_000)
                 }
             } catch (e: InterruptedException) {
                 // session ended
@@ -247,7 +259,7 @@ class CamServer(
             }
         }
 
-        private fun configMessage(op: String) = buildJsonObject {
+        private fun configMessage(op: String, acks: Boolean = false) = buildJsonObject {
             put("op", op)
             put("width", config.width)
             put("height", config.height)
@@ -256,10 +268,12 @@ class CamServer(
             put("camera", config.camera)
             put("torch", config.torch)
             put("codec", config.codec)
+            if (acks) put("acks", true)
         }
 
         override fun close() {
             queue.close()
+            flow.close()
             try {
                 socket.close()
             } catch (_: IOException) {
@@ -279,40 +293,54 @@ class CamServer(
     }
 
     /**
-     * Frames waiting for the network. A slow network must cost frames, not latency: a key frame
-     * replaces everything still queued (so JPEG streams always send the newest frame), and when
-     * the backlog of H.264 frames grows too long it is dropped and a key frame is requested.
+     * Frames waiting for the network. A slow network must cost frames, not latency: a JPEG
+     * replaces the one still queued, an H.264 key frame replaces a long backlog (a short one is
+     * sent, skipping it would show as a hiccup), and when the backlog grows too long it is dropped
+     * and a key frame is requested. Encoders may ignore a request, so it is repeated until one comes.
      */
-    internal class FrameQueue(private val onOverflow: () -> Unit) {
+    internal class FrameQueue(
+        private val onOverflow: () -> Unit = {},
+        private val clockNs: () -> Long = System::nanoTime,
+        private val requestKeyFrame: () -> Unit,
+    ) {
         private val lock = ReentrantLock()
         private val available = lock.newCondition()
         private val frames = ArrayDeque<PendingFrame>()
         private var closed = false
         private var waitingForKey = false
+        private var requestedAtNs = 0L
+        private var recoverUntilNs = clockNs() // a while after the key frame that follows a drop
         @Volatile var maxBacklog = 8
 
         fun offer(f: PendingFrame) {
             var overflow = false
+            var request = false
             lock.withLock {
                 if (closed) return
                 when {
                     f.isKey -> {
-                        frames.clear()
+                        if (frames.size > maxBacklog / 2 || frames.any { it.isKey }) frames.clear()
+                        if (waitingForKey) recoverUntilNs = clockNs() + RECOVERY_NS
                         waitingForKey = false
                     }
-                    waitingForKey -> return
-                    frames.size >= maxBacklog -> {
+                    waitingForKey -> request = clockNs() - requestedAtNs > KEY_FRAME_RETRY_NS
+                    // Sending that key frame can take longer than a normal backlog may last. Dropping
+                    // again before it is through would ask for the next one, and so on forever.
+                    frames.size >= (if (clockNs() < recoverUntilNs) maxBacklog * 6 else maxBacklog) -> {
                         frames.clear()
                         waitingForKey = true
                         overflow = true
+                        request = true
                     }
                 }
                 if (!waitingForKey) {
                     frames.addLast(f)
                     available.signal()
                 }
+                if (request) requestedAtNs = clockNs()
             }
             if (overflow) onOverflow()
+            if (request) requestKeyFrame()
         }
 
         fun take(): PendingFrame? = lock.withLock {
@@ -330,6 +358,8 @@ class CamServer(
         const val HANDSHAKE_TIMEOUT_MS = 15_000
         const val MAX_PENDING_CONNECTIONS = 4
         const val SEND_BUFFER_BYTES = 128 * 1024
+        private const val RECOVERY_NS = 2_000_000_000L
+        private const val KEY_FRAME_RETRY_NS = 300_000_000L
 
         /** About a quarter of a second of frames may queue up before they are dropped. */
         fun backlogFor(fps: Int) = maxOf(2, fps / 4)

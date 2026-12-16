@@ -246,7 +246,8 @@ class App:
                     log.info("USB: %s (%s) %s", p.model, p.serial, "ready" if p.ready else p.state)
                 last = phones
                 self.events.put(("usb", phones))
-            self._closing.wait(USB_POLL_S if not reported else 10 * USB_POLL_S)
+            # Each look starts adb.exe; leave the computer alone while it is showing video.
+            self._closing.wait(10 * USB_POLL_S if reported or self.session else USB_POLL_S)
 
     def refresh_devices(self) -> None:
         selected = self.tree.selection()
@@ -443,7 +444,8 @@ class App:
             on_finished=lambda: self.events.put(("finished", None)),
         )
         log.info("Starting webcam from %s: %dx%d at %s fps", target.describe(), width, height, settings.fps)
-        self.session = StreamSession(self.store, target, settings, output, callbacks)
+        self.session = StreamSession(self.store, target, settings, output, callbacks,
+                                     preview_size=PREVIEW_SIZE)
         self.session.start()
         self.start_btn.config(text="Stop webcam")
         self.res_box.config(state="disabled")

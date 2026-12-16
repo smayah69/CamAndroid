@@ -62,6 +62,7 @@ class CameraXFrameSource(
     @Volatile private var deviceOrientation = 0
     @Volatile private var sensorRotation = 0
     @Volatile private var encoder: H264Encoder? = null
+    @Volatile private var bitrateLimit = Int.MAX_VALUE // what the network can carry
     private var camera: Camera? = null
     private var bound: StreamConfig? = null
 
@@ -106,10 +107,15 @@ class CameraXFrameSource(
                 bind(config)
             } else {
                 setTorch(config.torch)
-                if (current.quality != config.quality) encoder?.setBitrate(config.bitrate)
+                if (current.quality != config.quality) encoder?.setBitrate(minOf(config.bitrate, bitrateLimit))
                 bound = config
             }
         }
+    }
+
+    override fun setBitrate(bitsPerSecond: Int) {
+        bitrateLimit = bitsPerSecond
+        encoder?.setBitrate(bitsPerSecond)
     }
 
     override fun requestKeyFrame() {
@@ -199,15 +205,16 @@ class CameraXFrameSource(
     /** Creates an encoder sized to what the camera will produce and hands its surface to CameraX. */
     private fun provideEncoderSurface(request: SurfaceRequest, c: StreamConfig) {
         val size = request.resolution
+        val bitrate = minOf(c.bitrate, bitrateLimit)
         val enc = try {
-            H264Encoder(size.width, size.height, c.fps, c.bitrate, ::onEncodedFrame) { onError(it) }
+            H264Encoder(size.width, size.height, c.fps, bitrate, ::onEncodedFrame) { onError(it) }
         } catch (e: Exception) {
             Log.e(TAG, "Cannot start H.264 encoder", e)
             onError("Cannot start the video encoder: ${e.message}")
             request.willNotProvideSurface()
             return
         }
-        Log.i(TAG, "Encoder ${enc.name} ${size.width}x${size.height} at ${c.bitrate / 1000} kbit/s")
+        Log.i(TAG, "Encoder ${enc.name} ${size.width}x${size.height} at ${bitrate / 1000} kbit/s")
         request.setTransformationInfoListener(mainExecutor) { sensorRotation = it.rotationDegrees }
         encoder = enc
         request.provideSurface(enc.surface, mainExecutor) {

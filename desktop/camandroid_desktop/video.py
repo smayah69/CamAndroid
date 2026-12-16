@@ -58,6 +58,9 @@ class _MFBackend:
     def picture(self, width: int, height: int) -> np.ndarray:
         return self._dec.to_rgb(width, height)
 
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        return self._dec.render(opts.width, opts.height, rotation, opts.mirror, opts.fill)
+
     def close(self) -> None:
         self._dec.close()
 
@@ -87,6 +90,9 @@ class _FFmpegBackend:
     def picture(self, width: int, height: int) -> np.ndarray:
         return self._frame.reformat(width=width, height=height, format="rgb24").to_ndarray()
 
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        return None  # development only: picture() and compose() will do
+
     def close(self) -> None:
         self._frame = None
 
@@ -105,24 +111,28 @@ class H264Decoder:
                 errors.append(f"{backend.name}: {e}")
         else:
             raise RuntimeError("; ".join(errors))
-        self._synced = False
+        self.synced = False
 
     def decode(self, frame: Frame) -> tuple[int, int] | None:
         """Returns the picture size when a new picture is ready, or None (waiting for more data)."""
-        if not self._synced and not frame.flags & FLAG_KEY_FRAME:
+        if not self.synced and not frame.flags & FLAG_KEY_FRAME:
             return None
         try:
             size = self._backend.decode(frame.data)
         except Exception as e:  # noqa: BLE001 - corrupt data must not end the stream
             log.warning("H.264 decode error, waiting for the next key frame: %s", e)
-            self._synced = False
+            self.synced = False
             return None
-        self._synced = True
+        self.synced = True
         return size
 
     def picture(self, width: int, height: int) -> np.ndarray:
         """The latest picture, scaled to width x height while converting to RGB."""
         return self._backend.picture(width, height)
+
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        """The latest picture finished for the output in one go, or None if the decoder can't."""
+        return self._backend.render(rotation, opts)
 
     def close(self) -> None:
         self._backend.close()
@@ -177,8 +187,20 @@ class Renderer:
             size = self._h264.decode(frame)
             if size is None:
                 return None
+            finished = self._h264.render(rotation, opts)
+            if finished is not None:
+                return finished
             arr = self._h264.picture(*_scaled_size(size, swap, opts))
         return compose(arr, rotation, opts)
+
+    @property
+    def needs_key_frame(self) -> bool:
+        """True when nothing can be decoded until the next key frame."""
+        return self._h264 is not None and not self._h264.synced
+
+    def skip_to_key_frame(self) -> None:
+        if self._h264:
+            self._h264.synced = False
 
     @property
     def decoder_name(self) -> str:

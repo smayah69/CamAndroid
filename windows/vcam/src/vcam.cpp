@@ -168,38 +168,79 @@ class FrameReader {
 public:
     ~FrameReader() { Close(); }
 
-    /** Copies the latest frame into `rgb` (RGB24 top-down). Returns false if none is fresh. */
+    /**
+     * Copies the latest frame into `rgb` (RGB24 top-down). When the writer is busy with the next
+     * one for too long, `rgb` keeps the previous frame. Returns false if there is no live video.
+     */
     bool Read(std::vector<uint8_t>& rgb, int& width, int& height) {
         if (!view_ && !Open()) return false;
         const auto* hdr = reinterpret_cast<const VCamHeader*>(view_);
-        if (hdr->magic != VCAM_MAGIC || hdr->version != VCAM_VERSION) return false;
-        for (int attempt = 0; attempt < 4; ++attempt) {
+        // Writing takes about a millisecond. Sleeping here would be wrong: Sleep(1) can take 16 ms,
+        // which is the time between two frames, so the next look would find the writer busy again.
+        const ULONGLONG start = GetTickCount64();
+        while (GetTickCount64() - start < 12) {
             const uint32_t s1 = hdr->seq;
             MemoryBarrier();
-            if (s1 & 1u) {
-                Sleep(1);
+            // Version 0.3.55 and older also blank the whole header for an instant while writing.
+            if ((s1 & 1u) || hdr->magic != VCAM_MAGIC || hdr->version != VCAM_VERSION) {
+                if (!live_ && !(s1 & 1u)) return false;  // not ours
+                if (!SwitchToThread()) YieldProcessor();
                 continue;
             }
             const uint32_t w = hdr->width, h = hdr->height;
             const uint64_t ts = hdr->timestamp_ms;
-            if (w == 0 || h == 0 || w > VCAM_MAX_WIDTH || h > VCAM_MAX_HEIGHT) return false;
-            const uint64_t now = NowUnixMs();
-            if (now > ts + VCAM_STALE_MS) return false;
+            MemoryBarrier();
+            if (hdr->seq != s1) continue;
+            if (w == 0 || h == 0 || w > VCAM_MAX_WIDTH || h > VCAM_MAX_HEIGHT) return Lost();
             const size_t bytes = static_cast<size_t>(w) * h * 3;
-            if (sizeof(VCamHeader) + bytes > viewSize_) return false;
-            rgb.resize(bytes);
-            memcpy(rgb.data(), view_ + sizeof(VCamHeader), bytes);
+            if (sizeof(VCamHeader) + bytes > viewSize_) return Lost();
+            if (NowUnixMs() > ts + VCAM_STALE_MS) return Lost();
+            copy_.resize(bytes);
+            memcpy(copy_.data(), view_ + sizeof(VCamHeader), bytes);
             MemoryBarrier();
             if (hdr->seq == s1) {
-                width = static_cast<int>(w);
-                height = static_cast<int>(h);
-                return true;
+                rgb.swap(copy_);
+                width_ = static_cast<int>(w);
+                height_ = static_cast<int>(h);
+                timestamp_ = ts;
+                seq_ = s1;
+                fps_ = hdr->fps;
+                live_ = true;
+                break;
             }
         }
-        return false;
+        if (!live_ || NowUnixMs() > timestamp_ + VCAM_STALE_MS) return Lost();
+        width = width_;
+        height = height_;
+        return true;
+    }
+
+    /** True when video is running but the frame returned last is still the newest. */
+    bool WaitingForNext() const {
+        if (!view_ || !live_) return false;
+        const uint32_t seq = reinterpret_cast<const VCamHeader*>(view_)->seq;
+        return seq == seq_ || (seq & 1u);
+    }
+
+    /**
+     * True when an app that takes only some of the frames (30 of 60 per second) looks right when
+     * one replaces the other. It would then get sometimes the old and sometimes the new one, which
+     * looks uneven; looking a little later avoids that.
+     */
+    bool AtFrameChange(REFERENCE_TIME interval) const {
+        if (!live_ || fps_ == 0 || fps_ > 240) return false;
+        const REFERENCE_TIME period = 10000000 / static_cast<REFERENCE_TIME>(fps_);
+        if (interval * 2 < period * 3) return false;
+        const REFERENCE_TIME age = (static_cast<REFERENCE_TIME>(NowUnixMs()) - static_cast<REFERENCE_TIME>(timestamp_)) * 10000;
+        return age < 40000 || age > period - 30000;
     }
 
 private:
+    bool Lost() {
+        live_ = false;
+        return false;
+    }
+
     bool Open() {
         const ULONGLONG now = GetTickCount64();
         if (now - lastAttempt_ < 500) return false;
@@ -232,6 +273,41 @@ private:
     const uint8_t* view_ = nullptr;
     size_t viewSize_ = 0;
     ULONGLONG lastAttempt_ = 0;
+
+    // The frame returned last.
+    std::vector<uint8_t> copy_;
+    int width_ = 0, height_ = 0;
+    uint64_t timestamp_ = 0;
+    uint32_t seq_ = 0;
+    uint32_t fps_ = 0;
+    bool live_ = false;
+};
+
+/** Waits with sub-millisecond precision where Windows can (10 version 1803 and later). */
+class PreciseTimer {
+public:
+    PreciseTimer() {
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }
+    ~PreciseTimer() {
+        if (timer_) CloseHandle(timer_);
+    }
+    PreciseTimer(const PreciseTimer&) = delete;
+    PreciseTimer& operator=(const PreciseTimer&) = delete;
+
+    /** Waits for `time` (100 ns units). Returns false as soon as `stop` is signalled. */
+    bool Wait(REFERENCE_TIME time, HANDLE stop) {
+        LARGE_INTEGER due;
+        due.QuadPart = -time;
+        if (time <= 0 || !timer_ || !SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE))
+            return WaitForSingleObject(stop, time <= 0 ? 0 : static_cast<DWORD>(time / 10000)) == WAIT_TIMEOUT;
+        const HANDLE handles[] = {stop, timer_};
+        return WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+    }
+
+private:
+    HANDLE timer_ = nullptr;
 };
 
 /** Renders "waiting for the phone" into a bottom-up BGR24 DIB of the given size. */
@@ -1033,30 +1109,42 @@ void VCamPin::StreamLoop() {
     const VideoFormat f = format_;
     const REFERENCE_TIME interval = f.frameInterval;
     const long imageSize = static_cast<long>(StrideOf(f.width)) * f.height;
+    const REFERENCE_TIME ms = 10000;
+    PreciseTimer timer;
     REFERENCE_TIME next = 0;
+    REFERENCE_TIME wait = 0;
     bool first = true;
-    DWORD waitMs = 0;
-    while (WaitForSingleObject(stopEvent_, waitMs) == WAIT_TIMEOUT) {
+    bool waited = false;
+    bool atChange = false;
+    while (timer.Wait(wait, stopEvent_)) {
         if (filter_->State() != State_Running) {
-            waitMs = 10;
+            wait = 10 * ms;
             first = true;
             next = 0;
             continue;
         }
         const REFERENCE_TIME now = filter_->StreamTime();
         if (!first && now < next) {
-            waitMs = static_cast<DWORD>((next - now) / 10000);
-            if (waitMs == 0) waitMs = 1;
+            wait = (std::min)(next - now, interval);
+            continue;
+        }
+        // Follow the phone's rhythm: rather than repeating a frame because the next one is a moment
+        // away (and skipping one later), wait for it.
+        const bool late = !first && reader_.WaitingForNext();
+        if (late && now < next + interval / 2) {
+            wait = ms / 2;
+            waited = true;
             continue;
         }
         IMediaSample* sample = nullptr;
         if (FAILED(allocator_->GetBuffer(&sample, nullptr, nullptr, 0)) || !sample) {
-            waitMs = 5;
+            wait = 5 * ms;
             continue;
         }
         BYTE* data = nullptr;
         if (SUCCEEDED(sample->GetPointer(&data)) && sample->GetSize() >= imageSize) {
             FillSample(data, f);
+            atChange = reader_.AtFrameChange(interval);
             sample->SetActualDataLength(imageSize);
             REFERENCE_TIME t0 = now > 0 ? now : 0;
             REFERENCE_TIME t1 = t0 + interval;
@@ -1067,16 +1155,19 @@ void VCamPin::StreamLoop() {
             sample->Release();
             if (hr == S_FALSE || FAILED(hr)) {
                 // Downstream refused (flushing or stopping); back off until the state changes.
-                waitMs = 20;
+                wait = 20 * ms;
                 continue;
             }
         } else {
             sample->Release();
         }
         first = false;
-        next += interval;
+        // After waiting for a frame, look for the next one slightly early to stay in step with it.
+        next = waited ? now + interval - 3 * ms / 2 : next + interval;
+        if (atChange && !waited) next += 4 * ms;
+        waited = false;
         if (next < now) next = now + interval;  // never burst to catch up
-        waitMs = 0;
+        wait = 0;
     }
 }
 
