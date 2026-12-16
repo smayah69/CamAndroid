@@ -16,16 +16,12 @@ import java.nio.ByteBuffer
 /**
  * Hardware H.264 encoder fed by the camera through an input [surface]. Emits Annex-B access
  * units; key frames are prefixed with SPS/PPS so a decoder can start from any of them.
- *
- * With limitFps the encoder drops frames beyond [fps]. Only for cameras that run faster than that:
- * the limiter also drops frames that come a little early, which at the right rate means hiccups.
  */
 class H264Encoder(
     width: Int,
     height: Int,
     fps: Int,
     bitrate: Int,
-    limitFps: Boolean,
     private val onFrame: (data: ByteArray, keyFrame: Boolean, timestampUs: Long) -> Unit,
     private val onFailure: (String) -> Unit,
 ) {
@@ -91,7 +87,7 @@ class H264Encoder(
             if (caps.encoderCapabilities.isBitrateModeSupported(cbr)) setInteger(MediaFormat.KEY_BITRATE_MODE, cbr)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // B-frames add a frame of latency
-                if (limitFps) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setInteger(MediaFormat.KEY_LATENCY, 1)
         }
