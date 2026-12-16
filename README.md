@@ -24,8 +24,7 @@ Use your Android phone's camera as a webcam on your computer, over Wi-Fi or USB.
 
 ### 1. Install
 
-Download the newest release from the [Releases](../../releases) page. Windows builds are signed
-through [SignPath Foundation](https://signpath.org) (see [Code signing policy](#code-signing-policy)). A new one is published
+Download the newest release from the [Releases](../../releases) page. A new one is published
 automatically for every update:
 
 - **Phone:** `CamAndroid-<version>.apk`. Allow "install unknown apps" if prompted.
@@ -35,8 +34,8 @@ automatically for every update:
 There is also `CamAndroid-<version>-portable.exe`, which needs no installer and no admin rights. On
 first start it offers to install the camera for your Windows user only.
 
-Until the Windows app is signed and has built up reputation (see [Signing](#signing)), Windows
-SmartScreen may warn about an unknown publisher. Choose *More info → Run anyway*.
+The Windows app is not code-signed (see [Signing](#signing)), so Windows SmartScreen may warn about an
+unknown publisher. Choose *More info → Run anyway*.
 
 ### 2. Pair (one time)
 
@@ -178,13 +177,14 @@ The camera is a **user-mode** COM DLL loaded by video apps, not a kernel driver.
 driver signing (WHQL or attestation) for it, and installing it never needs test-signing mode or
 Secure Boot changes.
 
-Authenticode signing is still worth doing: it builds SmartScreen reputation for the publisher, so the
-"unknown publisher" warning goes away after enough downloads, and makes antivirus software less
-suspicious. Release builds are signed through SignPath Foundation (see
-[Code signing policy](#code-signing-policy)). A certificate you own also works: add its `.pfx` as
+**Windows releases are currently not signed.** Windows may therefore warn about an unknown publisher, and
+antivirus software may be more suspicious. To check a download, compare its SHA-256 with
+`SHA256SUMS.txt` on the release page. (The bundled `adb.exe` keeps Google's own signature.)
+
+If you have a code-signing certificate, the CI signs releases with it: add its `.pfx` as
 `WINDOWS_SIGNING_PFX_BASE64` (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))`)
-and `WINDOWS_SIGNING_PFX_PASSWORD`. New certificates live on hardware tokens or cloud HSMs and can't
-be exported as a `.pfx`, so SignPath is the practical route for CI.
+and `WINDOWS_SIGNING_PFX_PASSWORD`. New certificates usually live on hardware tokens or cloud HSMs and
+can't be exported as a `.pfx`.
 
 A self-signed certificate doesn't help other people. It is only trusted on machines where you import it.
 
@@ -210,25 +210,7 @@ To use your own keystore instead, set `ANDROID_KEYSTORE_BASE64` (the keystore, b
 `ANDROID_KEYSTORE_PASSWORD`, and optionally `ANDROID_KEY_ALIAS` (default `camandroid`) and
 `ANDROID_KEY_PASSWORD`.
 
-## Code signing policy
-
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
-
-- Committers and reviewers: [smayah69](https://github.com/smayah69)
-- Approvers: [smayah69](https://github.com/smayah69)
-
-Only files built from this repository by GitHub Actions are signed: `camandroid.exe`, the
-CamAndroid camera DLLs and the installer. The installer also contains Google's `adb`, which keeps
-Google's own signature.
-
-Setup: the CI submits release builds to SignPath once these exist in *Settings › Secrets and
-variables › Actions*: the secret `SIGNPATH_API_TOKEN` and the variable `SIGNPATH_ORGANIZATION_ID`
-(optional: `SIGNPATH_PROJECT_SLUG`, default `CamAndroid`, and `SIGNPATH_SIGNING_POLICY`, default
-`release-signing`). The SignPath project needs the artifact configurations `app` and `installer`
-from [`.signpath/artifact-configurations`](.signpath/artifact-configurations).
-
-### Privacy
+## Privacy
 
 CamAndroid sends no data anywhere except what it needs to work:
 

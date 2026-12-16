@@ -503,6 +503,7 @@ jobs:
       TAG: ${{ needs.version.outputs.tag }}
       SIGNING: ${{ needs.android.outputs.signing }}
       CERT: ${{ needs.android.outputs.cert }}
+      WINDOWS_SIGNED: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 != '' || secrets.SIGNPATH_API_TOKEN != '' }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@v4
@@ -566,7 +567,9 @@ jobs:
             echo
             echo "APK signing certificate (SHA-256): \`$CERT\`"
             echo
-            echo "Windows code signing: free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) ([policy](https://github.com/$GITHUB_REPOSITORY#code-signing-policy))."
+            if [ "$WINDOWS_SIGNED" != true ]; then
+              echo "The Windows files are not code-signed, so Windows may warn about an unknown publisher (*More info → Run anyway*)."
+            fi
             echo
             if [ "$SIGNING" = temporary ]; then
               echo "> [!WARNING]"
