@@ -105,19 +105,19 @@ class H264Decoder:
                 errors.append(f"{backend.name}: {e}")
         else:
             raise RuntimeError("; ".join(errors))
-        self._synced = False
+        self.synced = False
 
     def decode(self, frame: Frame) -> tuple[int, int] | None:
         """Returns the picture size when a new picture is ready, or None (waiting for more data)."""
-        if not self._synced and not frame.flags & FLAG_KEY_FRAME:
+        if not self.synced and not frame.flags & FLAG_KEY_FRAME:
             return None
         try:
             size = self._backend.decode(frame.data)
         except Exception as e:  # noqa: BLE001 - corrupt data must not end the stream
             log.warning("H.264 decode error, waiting for the next key frame: %s", e)
-            self._synced = False
+            self.synced = False
             return None
-        self._synced = True
+        self.synced = True
         return size
 
     def picture(self, width: int, height: int) -> np.ndarray:
@@ -179,6 +179,15 @@ class Renderer:
                 return None
             arr = self._h264.picture(*_scaled_size(size, swap, opts))
         return compose(arr, rotation, opts)
+
+    @property
+    def needs_key_frame(self) -> bool:
+        """True when nothing can be decoded until the next key frame."""
+        return self._h264 is not None and not self._h264.synced
+
+    def skip_to_key_frame(self) -> None:
+        if self._h264:
+            self._h264.synced = False
 
     @property
     def decoder_name(self) -> str:

@@ -69,6 +69,7 @@ class MockPhone:
         self.clients: dict[str, str] = {}
         self.rotation = rotation
         self.codecs = list(codecs)
+        self.clock = time.time  # seconds, for the frame timestamps
         self.codec = ""  # what the last stream used
         self.started_with: dict | None = None
         self.updates: list[dict] = []
@@ -150,4 +151,4 @@ class MockPhone:
             if frames:
                 flags, data = frames[n % len(frames)]
                 n += 1
-                s.sendall(p.encode_frame(p.Frame(int(time.time() * 1e6), self.rotation, flags, data)))
+                s.sendall(p.encode_frame(p.Frame(int(self.clock() * 1e6), self.rotation, flags, data)))

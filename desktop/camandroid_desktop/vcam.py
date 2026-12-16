@@ -47,9 +47,13 @@ class VirtualCamera:
         self.width, self.height, self.fps = width, height, fps
         self._handle, self._addr = _create_mapping()
         self._buf = (ctypes.c_ubyte * MAP_SIZE).from_address(self._addr)
-        self._view = memoryview(self._buf).cast("B")
+        # Plain aligned stores: struct.pack_into() zeroes its target first, and a camera reading the
+        # header in that instant would take the phone for gone and flash its "waiting" picture.
+        self._fields = np.frombuffer(self._buf, dtype=np.uint32, count=6)  # magic ... fps
+        self._times = np.frombuffer(self._buf, dtype=np.uint64, count=2, offset=24)  # frame_index, timestamp_ms
         self._pixels = np.frombuffer(self._buf, dtype=np.uint8, count=MAP_SIZE - HEADER_SIZE, offset=HEADER_SIZE)
-        self._seq = struct.unpack_from("<I", self._view, SEQ_OFFSET)[0] & ~1
+        self._seq = int(self._fields[4]) & ~1
+        self._fields[:2] = MAGIC, VERSION
         self._index = 0
         self.device = "CamAndroid"
 
@@ -60,22 +64,28 @@ class VirtualCamera:
         if w > MAX_WIDTH or h > MAX_HEIGHT:
             raise ValueError(f"frame larger than {MAX_WIDTH}x{MAX_HEIGHT}")
         n = w * h * 3
-        self._seq += 1  # odd: readers skip the frame while we write
-        struct.pack_into("<I", self._view, SEQ_OFFSET, self._seq)
+        self._bump()  # odd: readers skip the frame while we write
         # One strided copy straight into shared memory, whatever the frame's memory layout.
         self._pixels[:n].reshape(h, w, 3)[...] = frame
         self._index += 1
-        HEADER.pack_into(self._view, 0, MAGIC, VERSION, w, h, self._seq, self.fps, self._index,
-                         int(time.time() * 1000))
-        self._seq += 1  # even: stable
-        struct.pack_into("<I", self._view, SEQ_OFFSET, self._seq)
+        self._header(w, h, int(time.time() * 1000))
+        self._bump()  # even: stable
+
+    def _bump(self) -> None:
+        self._seq = (self._seq + 1) & 0xFFFFFFFF
+        self._fields[4] = self._seq
+
+    def _header(self, w: int, h: int, timestamp_ms: int) -> None:
+        self._fields[2], self._fields[3], self._fields[5] = w, h, self.fps
+        self._times[0], self._times[1] = self._index, timestamp_ms
 
     def close(self) -> None:
         if self._addr:
             # Mark the stream stale immediately so the camera shows "waiting" without delay.
-            HEADER.pack_into(self._view, 0, MAGIC, VERSION, 0, 0, self._seq, 0, self._index, 0)
-            self._view.release()
-            self._pixels = None
+            self._bump()
+            self._header(0, 0, 0)
+            self._bump()
+            self._pixels = self._fields = self._times = None
             self._buf = None
             _kernel32().UnmapViewOfFile(ctypes.c_void_p(self._addr))
             _kernel32().CloseHandle(self._handle)

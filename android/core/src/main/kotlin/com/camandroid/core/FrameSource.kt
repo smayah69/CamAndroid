@@ -43,6 +43,9 @@ interface FrameSource {
     fun update(config: StreamConfig)
     fun stop()
 
+    /** Limits the H.264 bitrate to what the network can carry (at most the config's own bitrate). */
+    fun setBitrate(bitsPerSecond: Int) {}
+
     /** Asks the encoder for a key frame as soon as possible, after the network dropped frames. */
     fun requestKeyFrame() {}
 }

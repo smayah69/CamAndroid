@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from . import adb, protocol
+from . import adb, performance, protocol
 from .client import (
     CamAndroidError,
     FingerprintMismatchError,
@@ -23,6 +23,7 @@ from .client import (
     RemoteError,
     StreamSettings,
 )
+from .playout import Playout
 from .store import DeviceStore, PairedDevice
 from .video import OutputOptions, Renderer
 
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 FATAL_REMOTE_CODES = {"unknown_client", "bad_proof", "version"}
 GIVE_UP_AFTER_S = 120  # stop trying when no phone answers for this long (the phone app does the same)
+MAX_BACKLOG_S = 1.0  # this much undecoded video means the computer can't keep up: skip ahead
 APP_START_INTERVAL_S = 15  # over USB, reopen the phone app at most this often while it doesn't answer
 
 
@@ -102,12 +104,14 @@ class StreamSession(threading.Thread):
         callbacks: SessionCallbacks | None = None,
         virtual_camera: bool = True,
         preview_interval: float = 0.1,
+        preview_size: tuple[int, int] | None = None,
     ):
         super().__init__(name="camandroid-session", daemon=True)
         self.store, self.target, self.settings, self.output = store, target, settings, output
         self.cb = callbacks or SessionCallbacks()
         self.use_vcam = virtual_camera
         self.preview_interval = preview_interval
+        self.preview_size = preview_size  # previews are shrunk to about this size (default: full size)
         self._stop_event = threading.Event()
         self._conn: PhoneConnection | None = None
         self._pending: queue.Queue[dict] = queue.Queue()
@@ -143,6 +147,10 @@ class StreamSession(threading.Thread):
         self.cb.on_error(text)
 
     def run(self) -> None:
+        with performance.live_video(wifi=not self.target.usb):
+            self._run()
+
+    def _run(self) -> None:
         vcam = None
         try:
             if self.use_vcam:
@@ -224,26 +232,41 @@ class StreamSession(threading.Thread):
             renderer = Renderer(self.output)
             reader = _Reader(conn, self._pending, self._stop_event)
             reader.start()
-            lag = LagMeter()
+            playout = Playout()
+            waiting: collections.deque[tuple[float, protocol.Frame]] = collections.deque()  # arrival, frame
+            render_time = 0.0  # what it usually takes to decode and convert a frame
             bad_frames = 0
-            last_preview = 0.0
+            last_shown = last_preview = 0.0
             behind_logged = False
             window_start, window_frames, window_shown, window_bytes = time.monotonic(), 0, 0, 0
             while not self._stop_event.is_set():
-                batch = reader.take(timeout=0.5)
-                if not batch:
-                    continue
-                self._last_contact = self._answered_at = time.monotonic()
-                for arrival, f in batch:
-                    lag.arrived(arrival, f.timestamp_us)
+                for arrival, f in reader.take(timeout=0 if waiting else 0.5):
+                    playout.arrived(arrival, f.timestamp_us)
+                    waiting.append((arrival, f))
+                    window_frames += 1
                     window_bytes += len(f.data)
-                window_frames += len(batch)
-                *older, (_, newest) = batch
+                    self._last_contact = self._answered_at = arrival
+                if not waiting:
+                    continue
+                now = time.monotonic()
+                arrival, frame = waiting[0]
+                if now - arrival > MAX_BACKLOG_S:
+                    log.warning("This computer can't decode the video fast enough; skipping ahead")
+                    waiting.clear()
+                    renderer.skip_to_key_frame()
+                    reader.key_frame_wanted = True
+                    continue
+                # A frame whose successor is due already is decoded (later ones build on it) but not
+                # shown, unless the screen would stand still for too long.
+                show = len(waiting) == 1 or playout.due(waiting[1][1].timestamp_us) > now or now - last_shown > 0.1
+                # (The limit matters when the phone's clock starts over, e.g. after a camera switch.)
+                wait = min(playout.due(frame.timestamp_us), arrival + playout.MAX_WAIT_S) - render_time - now
+                if show and wait > 0.001:
+                    time.sleep(min(wait, 0.02))  # more precise than waiting on an event on Windows
+                    continue
+                waiting.popleft()
                 try:
-                    # Frames that piled up are decoded but not shown: only the newest one matters.
-                    for _, f in older:
-                        renderer.render(f, show=False)
-                    arr = renderer.render(newest)
+                    arr = renderer.render(frame, show=show)
                 except Exception:  # noqa: BLE001 - one bad frame must not stop the webcam
                     bad_frames += 1
                     if bad_frames == 1:
@@ -252,14 +275,17 @@ class StreamSession(threading.Thread):
                         raise
                     continue
                 bad_frames = 0
+                if renderer.needs_key_frame:
+                    reader.key_frame_wanted = True
                 if arr is None:
                     continue
                 if vcam:
                     vcam.send(arr)
                 self.frames += 1
                 window_shown += 1
-                now = time.monotonic()
-                self.delay = lag.delay(now, newest.timestamp_us)
+                render_time += 0.1 * (min(time.monotonic() - now, 0.05) - render_time)
+                now = last_shown = time.monotonic()
+                self.delay = playout.delay(now, frame.timestamp_us)
                 if self.delay > 1.0 and not behind_logged:
                     log.warning("Video is %.1f s behind (network or Wi-Fi congestion)", self.delay)
                 behind_logged = self.delay > 0.5 if behind_logged else self.delay > 1.0
@@ -281,7 +307,7 @@ class StreamSession(threading.Thread):
                     self._status(text)
                 if self.cb.on_preview and now - last_preview >= self.preview_interval:
                     last_preview = now
-                    self.cb.on_preview(Image.fromarray(np.ascontiguousarray(arr)))
+                    self.cb.on_preview(self._preview(arr))
         except TimeoutError as e:
             raise ConnectionError("no video from phone for 10 s") from e
         finally:
@@ -290,15 +316,26 @@ class StreamSession(threading.Thread):
             if renderer:
                 renderer.close()
 
+    def _preview(self, arr: np.ndarray) -> Image.Image:
+        if self.preview_size:  # copying full-size pictures for a thumbnail would cost a lot of time
+            step = max(1, min(arr.shape[1] // self.preview_size[0], arr.shape[0] // self.preview_size[1]))
+            arr = arr[::step, ::step]
+        return Image.fromarray(np.ascontiguousarray(arr))
+
 
 class _Reader(threading.Thread):
     """Reads the phone's messages as fast as they arrive, so video never waits in the OS receive
-    buffer while the session thread is busy. It also sends the pending setting changes: a TLS
-    connection must not be read and written from two threads at once."""
+    buffer while the session thread is busy. It also acknowledges frames and sends the pending
+    setting changes: a TLS connection must not be read and written from two threads at once."""
+
+    KEY_FRAME_REQUEST_S = 0.5
 
     def __init__(self, conn: PhoneConnection, pending: queue.Queue, stop: threading.Event):
         super().__init__(name="camandroid-reader", daemon=True)
         self.conn, self.pending, self.stop = conn, pending, stop
+        self.key_frame_wanted = False  # set by the session thread
+        self._key_frame_asked = 0.0
+        self._acks = False  # the phone understands "ack" and "keyframe" (older apps don't)
         self._frames: list[tuple[float, protocol.Frame]] = []
         self._cond = threading.Condition()
         self._error: BaseException | None = None
@@ -313,7 +350,12 @@ class _Reader(threading.Thread):
                     with self._cond:
                         self._frames.append((time.monotonic(), msg))
                         self._cond.notify()
+                    # When more data is here already, the next frame's acknowledgement covers this one.
+                    if self._acks and not self.conn.sock.pending():
+                        self.conn.ack(msg.timestamp_us)
                 elif msg.get("op") in ("started", "updated"):
+                    if msg["op"] == "started":
+                        self._acks = bool(msg.get("acks"))
                     log.info("Phone %s: %s", msg.get("op"), {k: v for k, v in msg.items() if k != "op"})
         except BaseException as e:  # noqa: BLE001 - handed to the session thread
             self._error = e
@@ -323,6 +365,12 @@ class _Reader(threading.Thread):
                 self._cond.notify()
 
     def _flush_pending(self) -> None:
+        if self.key_frame_wanted:
+            self.key_frame_wanted = False
+            now = time.monotonic()
+            if self._acks and now - self._key_frame_asked >= self.KEY_FRAME_REQUEST_S:
+                self._key_frame_asked = now
+                self.conn.request_key_frame()
         while True:
             try:
                 changes = self.pending.get_nowait()
@@ -333,7 +381,7 @@ class _Reader(threading.Thread):
     def take(self, timeout: float) -> list[tuple[float, protocol.Frame]]:
         """Everything received since the last call (arrival time, frame); raises when the reader stopped."""
         with self._cond:
-            if not self._frames and not self._done:
+            if timeout and not self._frames and not self._done:
                 self._cond.wait(timeout)
             batch, self._frames = self._frames, []
             if batch or not self._done:
@@ -341,36 +389,3 @@ class _Reader(threading.Thread):
         if self._error is not None:
             raise self._error
         raise ConnectionError("connection closed by phone")
-
-
-class LagMeter:
-    """How far behind real time the shown video is, beyond the usual capture-to-screen delay.
-
-    Phone timestamps and this computer's clock are unrelated, so the smallest difference seen
-    recently (the fastest a frame ever got here) is taken as "on time".
-    """
-
-    WINDOW_S = 60.0
-
-    def __init__(self):
-        self._buckets: collections.deque[tuple[int, float]] = collections.deque()  # (second, min offset)
-        self._last_ts = None
-
-    def arrived(self, arrival: float, timestamp_us: int) -> None:
-        ts = timestamp_us / 1e6
-        if self._last_ts is not None and not (0 <= ts - self._last_ts < 5):
-            self._buckets.clear()  # camera restarted or switched: new time base
-        self._last_ts = ts
-        offset = arrival - ts
-        second = int(arrival)
-        if self._buckets and self._buckets[-1][0] == second:
-            self._buckets[-1] = (second, min(self._buckets[-1][1], offset))
-        else:
-            self._buckets.append((second, offset))
-        while self._buckets and self._buckets[0][0] < second - self.WINDOW_S:
-            self._buckets.popleft()
-
-    def delay(self, now: float, timestamp_us: int) -> float:
-        if not self._buckets:
-            return 0.0
-        return max(0.0, now - timestamp_us / 1e6 - min(o for _, o in self._buckets))

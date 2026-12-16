@@ -37,3 +37,14 @@ def test_decodes_and_scales(size):
     left, right = pic[y, 320 - 100], pic[y, 320 + 100]
     assert is_red(left) and is_blue(right), (left, right)
     renderer.close()
+
+
+def test_padded_frames_come_out_at_once():
+    """Phone encoders pad some frames with filler data; no picture may be held back or lost."""
+    filler = b"\x00\x00\x00\x01\x0c" + b"\xff" * 500 + b"\x80"
+    stream = h264_stream(frames=12, size=(640, 360), color=None)
+    for f in stream[::3]:
+        f.data += filler
+    renderer = Renderer(OutputOptions(width=640, height=360))
+    assert all(renderer.render(f) is not None for f in stream)
+    renderer.close()

@@ -50,6 +50,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -58,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -156,6 +158,14 @@ private fun MainScreen() {
             AppGraph.autoStart.value = false
             startServer() // asks for the camera permission first if needed
         }
+    }
+
+    // Android slows Wi-Fi down when the screen goes off, which makes the video stutter.
+    val view = LocalView.current
+    val streaming = state.streaming != null
+    DisposableEffect(view, streaming) {
+        view.keepScreenOn = streaming
+        onDispose { view.keepScreenOn = false }
     }
 
     // A verified update is ready: open Android's installer right away (only while we are visible).
@@ -265,6 +275,12 @@ private fun ServerCard(state: ServerState, onStart: () -> Unit, onStop: () -> Un
                 else -> "Waiting for a computer…"
             }
             Text(status, color = MaterialTheme.colorScheme.primary)
+            if (s != null) {
+                Text(
+                    "Over Wi-Fi, keep this screen open: Android slows Wi-Fi down when the screen is off.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             state.idleStopAt?.let { stopAt ->
                 var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
                 LaunchedEffect(stopAt) {

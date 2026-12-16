@@ -116,6 +116,53 @@ class CamServerTest {
     }
 
     @Test
+    fun queueDoesNotDropAgainWhileTheKeyFrameIsSent() {
+        var keyRequests = 0
+        val q = CamServer.FrameQueue { keyRequests++ }
+        q.maxBacklog = 3
+        fun offer(n: Long, key: Boolean = false) =
+            q.offer(CamServer.PendingFrame(ByteArray(1), 0, if (key) Protocol.FLAG_KEY_FRAME else 0, n))
+        for (n in 1L..4L) offer(n)
+        offer(5, key = true)
+        for (n in 6L..12L) offer(n)
+        assertEquals(1, keyRequests)
+        for (n in 5L..12L) assertEquals(n, q.take()?.timestampUs)
+    }
+
+    @Test
+    fun regularKeyFrameDoesNotSkipAShortBacklog() {
+        val q = CamServer.FrameQueue {}
+        q.offer(CamServer.PendingFrame(ByteArray(1), 0, 0, 1))
+        q.offer(CamServer.PendingFrame(ByteArray(1), 0, Protocol.FLAG_KEY_FRAME, 2))
+        assertEquals(1L, q.take()?.timestampUs)
+        assertEquals(2L, q.take()?.timestampUs)
+    }
+
+    @Test
+    fun acknowledgementsAreOfferedToClientsThatAskForThem() {
+        store.put(PairedClient("test-client-1", "a", "11".repeat(32), 0))
+        TestClient(port).use { client ->
+            client.auth("11".repeat(32))
+            client.writer.writeControl(buildJsonObject { put("op", "start"); put("acks", true) })
+            assertEquals(true, client.reader.readControl().body.bool("acks"))
+            repeat(5) {
+                val frame = client.reader.read() as Message.Frame
+                client.writer.writeControl(buildJsonObject { put("op", "ack"); put("ts", frame.timestampUs) })
+            }
+            client.writer.writeControl(buildJsonObject { put("op", "keyframe") })
+            client.writer.writeControl(buildJsonObject { put("op", "start") })
+            while (true) {
+                val m = client.reader.read()
+                if (m is Message.Control) {
+                    assertEquals("started", m.op)
+                    assertEquals(null, m.body.bool("acks"), "older apps must not see it")
+                    break
+                }
+            }
+        }
+    }
+
+    @Test
     fun bitrateScalesWithPixelsAndQuality() {
         val hd60 = StreamConfig(1280, 720, 60, 80).bitrate
         assertTrue(hd60 in 5_000_000..8_000_000, "720p60 bitrate $hd60")

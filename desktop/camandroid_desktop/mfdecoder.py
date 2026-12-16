@@ -15,6 +15,11 @@ from .resources import find_bundled
 
 DLL = "camandroid-h264.dll"
 
+# Access unit delimiter. Phones pad some frames with filler data to keep the bitrate constant, and
+# the decoder then can't tell that the picture is complete: it holds it back until the next frame,
+# and one of the two is never shown. This marks the end of every frame.
+END_OF_FRAME = b"\x00\x00\x00\x01\x09\xf0"
+
 
 class DecoderUnavailable(Exception):
     pass
@@ -51,6 +56,7 @@ class MFDecoder:
 
     def decode(self, data: bytes) -> bool:
         """Feeds one access unit. True when a new picture is ready."""
+        data += END_OF_FRAME
         rc = self._lib.cah_decode(self._handle, data, len(data))
         if rc < 0:
             raise ValueError(f"H.264 decode failed (HRESULT 0x{rc & 0xFFFFFFFF:08X})")

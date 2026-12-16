@@ -148,10 +148,17 @@ class PhoneConnection:
     # -- streaming ---------------------------------------------------------------------------
 
     def start(self, settings: StreamSettings) -> None:
-        p.write_control(self.sock, {"op": "start", **asdict(settings)})
+        p.write_control(self.sock, {"op": "start", "acks": True, **asdict(settings)})
 
     def update(self, **changes) -> None:
         p.write_control(self.sock, {"op": "update", **changes})
+
+    def ack(self, timestamp_us: int) -> None:
+        """Tells the phone this frame arrived, so it notices a slow network right away."""
+        p.write_control(self.sock, {"op": "ack", "ts": timestamp_us})
+
+    def request_key_frame(self) -> None:
+        p.write_control(self.sock, {"op": "keyframe"})
 
     def stop(self) -> None:
         p.write_control(self.sock, {"op": "stop"})

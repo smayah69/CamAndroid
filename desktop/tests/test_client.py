@@ -180,8 +180,35 @@ def test_slow_computer_does_not_fall_behind(store):
         phone.close()
 
 
+@pytest.mark.parametrize("jump", [-3600, 3600])
+def test_video_continues_when_the_phone_clock_jumps(store, jump):
+    import time
+
+    phone = MockPhone()
+    try:
+        with PhoneConnection("127.0.0.1", phone.port) as conn:
+            phone.new_code()
+            device = conn.pair(store, phone.code)
+        shown = []
+        session = StreamSession(
+            store, Target(device=device), StreamSettings(width=320, height=240),
+            OutputOptions(width=320, height=240), SessionCallbacks(on_preview=lambda img: shown.append(time.monotonic())),
+            virtual_camera=False, preview_interval=0,
+        )
+        session.start()
+        time.sleep(1.5)
+        phone.clock = lambda: time.time() + jump
+        time.sleep(1.5)
+        session.stop()
+        session.join(5)
+        assert len(shown) > 40
+        assert max(b - a for a, b in zip(shown, shown[1:], strict=False)) < 0.5
+    finally:
+        phone.close()
+
+
 def test_lag_meter():
-    from camandroid_desktop.session import LagMeter
+    from camandroid_desktop.playout import LagMeter
 
     m = LagMeter()
     for i in range(100):  # on time: arrival = capture + 0.05 s (+ clock offset 1000 s)
