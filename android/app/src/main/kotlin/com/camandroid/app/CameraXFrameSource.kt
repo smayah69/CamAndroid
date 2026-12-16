@@ -183,7 +183,10 @@ class CameraXFrameSource(
                 // stream works the same with the screen off or the phone on a tripod.
                 .setTargetRotation(Surface.ROTATION_0)
             fpsRange?.let { setFpsRange(builder, it) }
-            builder.build().also { it.setSurfaceProvider(mainExecutor) { request -> provideEncoderSurface(request, c) } }
+            val limitFps = fpsRange == null || fpsRange.upper > c.fps
+            builder.build().also {
+                it.setSurfaceProvider(mainExecutor) { request -> provideEncoderSurface(request, c, limitFps) }
+            }
         } else {
             decimator = null
             val builder = ImageAnalysis.Builder()
@@ -203,11 +206,11 @@ class CameraXFrameSource(
     }
 
     /** Creates an encoder sized to what the camera will produce and hands its surface to CameraX. */
-    private fun provideEncoderSurface(request: SurfaceRequest, c: StreamConfig) {
+    private fun provideEncoderSurface(request: SurfaceRequest, c: StreamConfig, limitFps: Boolean) {
         val size = request.resolution
         val bitrate = minOf(c.bitrate, bitrateLimit)
         val enc = try {
-            H264Encoder(size.width, size.height, c.fps, bitrate, ::onEncodedFrame) { onError(it) }
+            H264Encoder(size.width, size.height, c.fps, bitrate, limitFps, ::onEncodedFrame) { onError(it) }
         } catch (e: Exception) {
             Log.e(TAG, "Cannot start H.264 encoder", e)
             onError("Cannot start the video encoder: ${e.message}")
