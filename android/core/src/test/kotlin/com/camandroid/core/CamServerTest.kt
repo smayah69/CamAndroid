@@ -130,6 +130,20 @@ class CamServerTest {
     }
 
     @Test
+    fun ignoredKeyFrameRequestIsRepeated() {
+        var now = 0L
+        var keyRequests = 0
+        val q = CamServer.FrameQueue(clockNs = { now }) { keyRequests++ }
+        q.maxBacklog = 2
+        now = 5_000_000_000
+        repeat(60) { // one second of video from an encoder that doesn't react
+            q.offer(CamServer.PendingFrame(ByteArray(1), 0, 0, it.toLong()))
+            now += 16_666_667
+        }
+        assertEquals(4, keyRequests)
+    }
+
+    @Test
     fun regularKeyFrameDoesNotSkipAShortBacklog() {
         val q = CamServer.FrameQueue {}
         q.offer(CamServer.PendingFrame(ByteArray(1), 0, 0, 1))

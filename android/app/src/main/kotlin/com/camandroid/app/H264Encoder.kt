@@ -136,8 +136,8 @@ class H264Encoder(
 
         // Key frames are several times bigger than the others, so each one is a small hiccup on a
         // slow network. Nothing gets lost over TCP and they are requested when needed, so they can
-        // be rare.
-        private const val KEY_FRAME_INTERVAL_S = 10
+        // be rare. Still below the 10 s after which the computer gives up on silent video.
+        private const val KEY_FRAME_INTERVAL_S = 5
 
         /** True when the phone can encode H.264; checked before offering it to the computer. */
         fun isAvailable(): Boolean = findEncoder(1280, 720) != null

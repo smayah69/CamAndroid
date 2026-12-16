@@ -58,6 +58,9 @@ class _MFBackend:
     def picture(self, width: int, height: int) -> np.ndarray:
         return self._dec.to_rgb(width, height)
 
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        return self._dec.render(opts.width, opts.height, rotation, opts.mirror, opts.fill)
+
     def close(self) -> None:
         self._dec.close()
 
@@ -86,6 +89,9 @@ class _FFmpegBackend:
 
     def picture(self, width: int, height: int) -> np.ndarray:
         return self._frame.reformat(width=width, height=height, format="rgb24").to_ndarray()
+
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        return None  # development only: picture() and compose() will do
 
     def close(self) -> None:
         self._frame = None
@@ -123,6 +129,10 @@ class H264Decoder:
     def picture(self, width: int, height: int) -> np.ndarray:
         """The latest picture, scaled to width x height while converting to RGB."""
         return self._backend.picture(width, height)
+
+    def render(self, rotation: int, opts: OutputOptions) -> np.ndarray | None:
+        """The latest picture finished for the output in one go, or None if the decoder can't."""
+        return self._backend.render(rotation, opts)
 
     def close(self) -> None:
         self._backend.close()
@@ -177,6 +187,9 @@ class Renderer:
             size = self._h264.decode(frame)
             if size is None:
                 return None
+            finished = self._h264.render(rotation, opts)
+            if finished is not None:
+                return finished
             arr = self._h264.picture(*_scaled_size(size, swap, opts))
         return compose(arr, rotation, opts)
 

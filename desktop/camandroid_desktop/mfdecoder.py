@@ -41,6 +41,8 @@ def _load():
         lib.cah_decode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         lib.cah_size.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         lib.cah_to_rgb.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        if hasattr(lib, "cah_render"):  # missing in DLLs from 0.3.55 and older
+            lib.cah_render.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 6
         lib.cah_destroy.argtypes = [ctypes.c_void_p]
         _lib = lib
     return _lib
@@ -72,6 +74,16 @@ class MFDecoder:
         """The latest picture as an RGB array, scaled to width x height."""
         out = np.empty((height, width, 3), dtype=np.uint8)
         if not self._lib.cah_to_rgb(self._handle, out.ctypes.data, width, height, width * 3):
+            raise ValueError("no picture decoded yet")
+        return out
+
+    def render(self, width: int, height: int, rotation: int, mirror: bool, fill: bool) -> np.ndarray | None:
+        """The latest picture rotated, mirrored and fitted into width x height, all in one pass
+        (several times faster than doing it with numpy). None when the DLL is too old for it."""
+        if not hasattr(self._lib, "cah_render"):
+            return None
+        out = np.empty((height, width, 3), dtype=np.uint8)
+        if not self._lib.cah_render(self._handle, out.ctypes.data, width, height, width * 3, rotation, mirror, fill):
             raise ValueError("no picture decoded yet")
         return out
 

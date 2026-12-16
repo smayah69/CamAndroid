@@ -6,6 +6,9 @@
 //   cah_decode(d, data, len)       -> 1 new picture, 0 needs more input, < 0 error (HRESULT)
 //   cah_size(d, &width, &height)   -> size of the latest picture
 //   cah_to_rgb(d, rgb, w, h, pitch)-> latest picture as RGB24, scaled (bilinear) to w x h
+//   cah_render(d, rgb, w, h, pitch, rotation, mirror, fill)
+//                                  -> latest picture as the finished w x h image: rotated clockwise,
+//                                     then mirrored, letterboxed or (fill) cropped
 //   cah_destroy(d)
 //
 // Input is Annex-B H.264 access units (SPS/PPS before key frames), one per call.
@@ -205,6 +208,91 @@ void ConvertRows(const Decoder* d, uint8_t* rgb, int ow, int oh, int pitch, int 
     }
 }
 
+/** Where one output column or row takes its samples from along one axis of the picture. */
+struct Sample {
+    int a, b;         // neighbouring luma positions, -1: outside the picture (black)
+    int f;            // weight of b, 0..255
+    int c;            // chroma position (column of U, or row)
+};
+
+/**
+ * Samples for `out` output pixels showing `size` scaled pixels, centred, of a source axis with
+ * `src` pixels. Both ends are cut off when the scaled picture is larger than the output.
+ */
+std::vector<Sample> Axis(int out, int size, int src, bool reversed, bool column) {
+    std::vector<Sample> axis(static_cast<size_t>(out), Sample{-1, -1, 0, 0});
+    const int offset = (out - size) / 2;
+    for (int i = std::max(0, offset); i < std::min(out, offset + size); ++i) {
+        const int p = reversed ? size - 1 - (i - offset) : i - offset;
+        const int s = std::max(0, static_cast<int>(((p * 2 + 1) * static_cast<int64_t>(src) * 128) / size) - 128);
+        Sample& m = axis[static_cast<size_t>(i)];
+        m.a = std::min(s >> 8, src - 1);
+        m.b = std::min(m.a + 1, src - 1);
+        m.f = s & 0xFF;
+        const int nearest = m.a + (m.f >> 7);
+        m.c = column ? std::min(nearest & ~1, src - 2) : std::min(nearest / 2, src / 2 - 1);
+    }
+    return axis;
+}
+
+/**
+ * Output rows [y0, y1). Swap: the picture is turned by 90 or 270 degrees, so `across` (one entry
+ * per output column) walks over source rows and `down` over source columns.
+ */
+template <bool Swap>
+void RenderRows(const Decoder* d, uint8_t* rgb, int ow, int pitch, int y0, int y1, const Sample* across,
+                const Sample* down) {
+    const size_t w = d->picW, h = d->picH;
+    const uint8_t* Y = d->nv12.data();
+    const uint8_t* UV = Y + w * h;
+    int left = 0, right = ow;  // columns that show the picture; the others are black
+    while (left < right && across[left].a < 0) ++left;
+    while (right > left && across[right - 1].a < 0) --right;
+    for (int oy = y0; oy < y1; ++oy) {
+        uint8_t* row = rgb + static_cast<size_t>(oy) * pitch;
+        const bool black = down[oy].a < 0;
+        memset(row, 0, static_cast<size_t>(black ? ow : left) * 3);
+        if (!black) memset(row + static_cast<size_t>(right) * 3, 0, static_cast<size_t>(ow - right) * 3);
+    }
+    // Narrow strips keep the source lines in the cache while walking across them.
+    const int strip = Swap ? 64 : ow;
+    for (int x0 = left; x0 < right; x0 += strip) {
+        const int x1 = std::min(right, x0 + strip);
+        for (int oy = y0; oy < y1; ++oy) {
+            const Sample m = down[oy];
+            if (m.a < 0) continue;
+            uint8_t* out = rgb + static_cast<size_t>(oy) * pitch + static_cast<size_t>(x0) * 3;
+            for (int ox = x0; ox < x1; ++ox, out += 3) {
+                const Sample& n = across[ox];
+                const Sample& r = Swap ? n : m;
+                const Sample& c = Swap ? m : n;
+                const uint8_t* r0 = Y + r.a * w;
+                const uint8_t* r1 = Y + r.b * w;
+                const uint8_t* uv = UV + r.c * w + c.c;
+                const int top = r0[c.a] * (256 - c.f) + r0[c.b] * c.f;
+                const int bottom = r1[c.a] * (256 - c.f) + r1[c.b] * c.f;
+                const int yv = (top * (256 - r.f) + bottom * r.f + 32768) >> 16;
+                const int u = uv[0] - 128, v = uv[1] - 128;
+                const int l = 298 * (yv - 16) + 128;
+                out[0] = Clamp((l + 409 * v) >> 8);
+                out[1] = Clamp((l - 100 * u - 208 * v) >> 8);
+                out[2] = Clamp((l + 516 * u) >> 8);
+            }
+        }
+    }
+}
+
+/** Runs work(first row, end row) for `height` rows, on several cores when there is much to do. */
+template <typename Work>
+void InParallel(int width, int height, const Work& work) {
+    const unsigned cores = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const int parts = static_cast<int64_t>(width) * height >= 400000 ? static_cast<int>(cores) : 1;
+    std::vector<std::thread> workers;
+    for (int i = 1; i < parts; ++i) workers.emplace_back(work, height * i / parts, height * (i + 1) / parts);
+    work(0, height / parts);
+    for (auto& t : workers) t.join();
+}
+
 }  // namespace
 
 extern "C" {
@@ -302,16 +390,31 @@ __declspec(dllexport) int cah_to_rgb(void* handle, uint8_t* rgb, int width, int 
         xs[static_cast<size_t>(ox)] = std::min(sx >> 8, w - 1);
         xf[static_cast<size_t>(ox)] = static_cast<uint8_t>(xs[static_cast<size_t>(ox)] == w - 1 ? 0 : sx & 0xFF);
     }
-    // Large pictures are split across cores; 1080p takes a few milliseconds.
-    const unsigned cores = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-    const int parts = static_cast<int64_t>(width) * height >= 400000 ? static_cast<int>(cores) : 1;
-    std::vector<std::thread> workers;
-    for (int i = 1; i < parts; ++i) {
-        const int y0 = height * i / parts, y1 = height * (i + 1) / parts;
-        workers.emplace_back(ConvertRows, d, rgb, width, height, pitch, y0, y1, xs.data(), xf.data());
-    }
-    ConvertRows(d, rgb, width, height, pitch, 0, height / parts, xs.data(), xf.data());
-    for (auto& t : workers) t.join();
+    InParallel(width, height, [&](int y0, int y1) {
+        ConvertRows(d, rgb, width, height, pitch, y0, y1, xs.data(), xf.data());
+    });
+    return 1;
+}
+
+__declspec(dllexport) int cah_render(void* handle, uint8_t* rgb, int width, int height, int pitch, int rotation,
+                                     int mirror, int fill) {
+    auto* d = static_cast<Decoder*>(handle);
+    if (!d || !rgb || d->nv12.empty() || width <= 0 || height <= 0 || pitch < width * 3) return 0;
+    const int w = static_cast<int>(d->picW), h = static_cast<int>(d->picH);
+    const bool swap = rotation == 90 || rotation == 270;
+    const int rw = swap ? h : w, rh = swap ? w : h;  // size after rotation
+    const double sx = static_cast<double>(width) / rw, sy = static_cast<double>(height) / rh;
+    const double scale = fill ? std::max(sx, sy) : std::min(sx, sy);
+    const int fw = std::max(2, static_cast<int>(rw * scale + 0.5)), fh = std::max(2, static_cast<int>(rh * scale + 0.5));
+    // Output left to right / top to bottom in terms of the unrotated picture:
+    //   0: right, down    90: up, right    180: left, up    270: down, left
+    const bool acrossReversed = (rotation == 90 || rotation == 180) != (mirror != 0);
+    const bool downReversed = rotation == 180 || rotation == 270;
+    const std::vector<Sample> across = Axis(width, fw, rw, acrossReversed, !swap);
+    const std::vector<Sample> down = Axis(height, fh, rh, downReversed, swap);
+    InParallel(width, height, [&](int y0, int y1) {
+        (swap ? RenderRows<true> : RenderRows<false>)(d, rgb, width, pitch, y0, y1, across.data(), down.data());
+    });
     return 1;
 }
 
